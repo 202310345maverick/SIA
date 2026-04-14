@@ -148,6 +148,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             // Set loading to false immediately - user can access app now
             setLoading(false);
           }
+
+          // Ensure loading always resolves for signed-in users
+          // (cached-user path previously left loading=true and blocked redirects)
+          setLoading(false);
           
           // OPTIMIZATION 5: Fetch token with timeout (without AbortController)
           Promise.race([

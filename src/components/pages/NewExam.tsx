@@ -575,7 +575,7 @@ export default function NewExam() {
                     your exam.
                   </p>
                   <div className="flex flex-col gap-2">
-                    {[20, 50, 100].map((num) => (
+                    {[20, 50, 100, 150, 200].map((num) => (
                       <button
                         key={num}
                         type="button"

@@ -3,6 +3,13 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { 
   X,
   Loader2,
@@ -35,6 +42,26 @@ interface ScanResult {
   percentage: number;
   letterGrade: string;
   timestamp: string;
+}
+
+type SupportedSheetFormat = 20 | 50 | 100 | 150 | 200;
+type ManualSheetFormat = 'auto' | SupportedSheetFormat;
+
+interface BubbleDetectionResult {
+  studentId: string;
+  answers: string[];
+  multipleAnswers: number[];
+  idDoubleShades: number[];
+  rawIdDigits: number[];
+  markersFound: boolean;
+  markerConfidence: number;
+  debugMarkers?: {
+    topLeft: { x: number; y: number };
+    topRight: { x: number; y: number };
+    bottomLeft: { x: number; y: number };
+    bottomRight: { x: number; y: number };
+  };
+  bubbleHits: Array<{ px: number; py: number; rx: number; ry: number; choice: string; qIndex: number }>;
 }
 
 export default function OMRScanner({ examId }: OMRScannerProps) {
@@ -72,6 +99,11 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
   const [markersDetected, setMarkersDetected] = useState(false);
   const [stabilizationProgress, setStabilizationProgress] = useState(0); // 0-100%
   const [alignmentError, setAlignmentError] = useState<string | null>(null);
+  const [manualSheetFormat, setManualSheetFormat] = useState<ManualSheetFormat>('auto');
+  const [detectedSheetFormat, setDetectedSheetFormat] = useState<SupportedSheetFormat | null>(null);
+  const [formatDetectionConfidence, setFormatDetectionConfidence] = useState<number | null>(null);
+  const [formatDetectionNote, setFormatDetectionNote] = useState<string | null>(null);
+  const [lastProcessedFormat, setLastProcessedFormat] = useState<SupportedSheetFormat | null>(null);
   const liveOverlayRef = useRef<HTMLCanvasElement>(null);
 
   // 200-item two-pass scanning state
@@ -175,11 +207,26 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
     }
   }, [stream]);
 
-  // Get the template type from question count
-  const getTemplateType = (): 20 | 50 | 100 | 150 | 200 => {
-    const numQ = exam?.num_items || 20;
+  const mapQuestionCountToFormat = (numQ: number): SupportedSheetFormat => {
     return numQ <= 20 ? 20 : numQ <= 50 ? 50 : numQ <= 100 ? 100 : numQ <= 150 ? 150 : 200;
   };
+
+  // Expected format from exam configuration
+  const getExpectedTemplateType = (): SupportedSheetFormat => {
+    const numQ = exam?.num_items || 20;
+    return mapQuestionCountToFormat(numQ);
+  };
+
+  // Active format used by guide overlay and scanner
+  const getTemplateType = (): SupportedSheetFormat => {
+    if (manualSheetFormat !== 'auto') return manualSheetFormat;
+    return detectedSheetFormat ?? getExpectedTemplateType();
+  };
+
+  useEffect(() => {
+    if (!exam) return;
+    setDetectedSheetFormat(getExpectedTemplateType());
+  }, [exam]);
 
   // Start camera
   const startCamera = async () => {
@@ -976,8 +1023,32 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
       
       console.log(`[OMR] Processing enhanced image: ${imageData.width}x${imageData.height}`);
       
-      // Process the image to detect filled bubbles
-      const { studentId, answers, multipleAnswers, idDoubleShades, rawIdDigits: detectedRawIdDigits, debugMarkers, markersFound, markerConfidence, bubbleHits } = await detectBubbles(imageData, exam.num_items, exam.choices_per_item);
+      // Detect sheet format first (or use manual override)
+      const expectedFormat = getExpectedTemplateType();
+      const formatDecision =
+        manualSheetFormat === 'auto'
+          ? detectSheetFormatFromImage(imageData)
+          : {
+              format: manualSheetFormat,
+              confidence: 1,
+              note: `Manual format override in use (${manualSheetFormat}-item).`,
+            };
+
+      const detectedFormat = formatDecision.format;
+      setDetectedSheetFormat(detectedFormat);
+      setFormatDetectionConfidence(formatDecision.confidence);
+      setFormatDetectionNote(formatDecision.note);
+      setLastProcessedFormat(detectedFormat);
+
+      if (detectedFormat !== expectedFormat) {
+        toast.warning(`Detected ${detectedFormat}-item sheet while exam is configured for ${expectedFormat} questions.`);
+      }
+
+      // Process bubbles using detected format geometry, but still grade against exam answer key size.
+      // For 200-item, scanner reads as two 100-item pages.
+      const scanQuestionCount = detectedFormat === 200 ? 100 : detectedFormat;
+      const { studentId, answers, multipleAnswers, idDoubleShades, rawIdDigits: detectedRawIdDigits, debugMarkers, markersFound, markerConfidence, bubbleHits } =
+        await detectBubbles(imageData, scanQuestionCount, exam.choices_per_item);
       
       // Check for alignment issues based on marker detection quality
       if (!markersFound || markerConfidence < 0.5) {
@@ -1169,7 +1240,7 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
       };
 
       // ── 200-item two-pass handling ──
-      if (exam.num_items > 150) {
+      if (detectedFormat === 200 || expectedFormat === 200) {
         if (scanPage === 1) {
           // Store page-1 data and advance to page-2 scan
           setPage1Answers(answers);
@@ -1952,23 +2023,7 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
     imageData: ImageData,
     numQuestions: number,
     choicesPerQuestion: number
-  ): Promise<{
-    studentId: string;
-    answers: string[];
-    multipleAnswers: number[];
-    idDoubleShades: number[];
-    rawIdDigits: number[]; // Array of detected digits per column (-1 = unshaded)
-    markersFound: boolean;
-    markerConfidence: number;
-    debugMarkers?: {
-      topLeft: { x: number; y: number };
-      topRight: { x: number; y: number };
-      bottomLeft: { x: number; y: number };
-      bottomRight: { x: number; y: number };
-    };
-    // Pixel coords of each detected answer bubble for overlay drawing
-    bubbleHits: Array<{ px: number; py: number; rx: number; ry: number; choice: string; qIndex: number }>;
-  }> => {
+  ): Promise<BubbleDetectionResult> => {
     const { data, width, height } = imageData;
 
     // 1. Convert to grayscale
@@ -2040,7 +2095,7 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
       grayscale, width, height, effectiveMarkers, layout, numQuestions, choicesPerQuestion
     );
 
-    return { 
+    return {
       studentId, 
       answers, 
       multipleAnswers, 
@@ -2050,6 +2105,104 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
       markerConfidence: noMarkersAtAll ? 0 : markers.confidence,
       debugMarkers: effectiveMarkers,
       bubbleHits,
+    };
+  };
+
+  const detectSheetFormatFromImage = (imageData: ImageData): {
+    format: SupportedSheetFormat;
+    confidence: number;
+    note: string;
+  } => {
+    const { data, width, height } = imageData;
+    const grayscale = new Uint8Array(width * height);
+    for (let i = 0; i < data.length; i += 4) {
+      grayscale[i / 4] = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+    }
+
+    const estimateConfidenceFor = (candidate: SupportedSheetFormat): number => {
+      const markerProbe = findCornerMarkers(new Uint8Array(0), width, height, grayscale, candidate === 200 ? 150 : candidate);
+      if (!markerProbe.found) return 0;
+
+      const frameW = markerProbe.topRight.x - markerProbe.topLeft.x;
+      const frameH = markerProbe.bottomLeft.y - markerProbe.topLeft.y;
+      if (frameW <= 0 || frameH <= 0) return 0;
+
+      const layout = getTemplateLayout(candidate);
+      const bubbleRX = (layout.bubbleDiameterNX * frameW) / 2;
+      const bubbleRY = (layout.bubbleDiameterNY * frameH) / 2;
+
+      let sampled = 0;
+      let validRatioSignals = 0;
+      let totalDarkRatio = 0;
+
+      const sampleQuestionNumbers = [1, 2, 5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 90, 100, 120, 140, 150, 175, 200]
+        .filter((q) => q <= candidate)
+        .slice(0, 10);
+
+      const choiceLabels = 'ABCDEFGH'.slice(0, Math.max(2, exam?.choices_per_item || 4)).split('');
+
+      for (const q of sampleQuestionNumbers) {
+        const block = layout.answerBlocks.find((b) => q >= b.startQ && q <= b.endQ);
+        if (!block) continue;
+        const rowInBlock = q - block.startQ;
+
+        const brightnesses: number[] = [];
+        for (let c = 0; c < choiceLabels.length; c++) {
+          const nx = block.firstBubbleNX + c * block.bubbleSpacingNX;
+          const ny = block.firstBubbleNY + rowInBlock * block.rowSpacingNY;
+          const { px, py } = mapToPixel(markerProbe, nx, ny);
+          const b = sampleBubbleAt(grayscale, width, height, px, py, bubbleRX, bubbleRY);
+          brightnesses.push(b);
+        }
+
+        if (brightnesses.length < 2) continue;
+        const sorted = [...brightnesses].sort((a, b) => a - b);
+        const darkest = sorted[0];
+        const brightest = sorted[sorted.length - 1];
+        if (brightest <= 20) continue;
+        totalDarkRatio += darkest / brightest;
+        validRatioSignals++;
+        sampled++;
+      }
+
+      if (sampled === 0 || validRatioSignals === 0) return 0;
+      const avgDarkRatio = totalDarkRatio / validRatioSignals;
+      const darknessScore = Math.max(0, Math.min(1, (0.95 - avgDarkRatio) / 0.45));
+      const markerScore = Math.max(0, Math.min(1, markerProbe.confidence || 0));
+      return markerScore * 0.65 + darknessScore * 0.35;
+    };
+
+    const candidates: SupportedSheetFormat[] = [20, 50, 100, 150, 200];
+    const scored = candidates.map((f) => ({ format: f, confidence: estimateConfidenceFor(f) }))
+      .sort((a, b) => b.confidence - a.confidence);
+
+    const best = scored[0];
+    const second = scored[1];
+    const expected = getExpectedTemplateType();
+
+    if (!best || best.confidence < 0.35) {
+      return {
+        format: expected,
+        confidence: 0.3,
+        note: `Auto-detect confidence is low; defaulted to exam format (${expected}).`,
+      };
+    }
+
+    const separation = best.confidence - (second?.confidence ?? 0);
+    if (separation < 0.08) {
+      return {
+        format: expected,
+        confidence: Math.max(0.4, best.confidence),
+        note: `Format is ambiguous between ${best.format} and ${second?.format ?? expected}; using exam format (${expected}).`,
+      };
+    }
+
+    return {
+      format: best.format,
+      confidence: best.confidence,
+      note: best.format === expected
+        ? `Auto-detected ${best.format}-item layout (matches exam).`
+        : `Auto-detected ${best.format}-item layout.`,
     };
   };
 
@@ -2405,14 +2558,18 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
         
         // Reset for next scan
         setScanResult(null);
-        setDetectedAnswers([]);
-        setDetectedStudentId('');
-        setMatchedStudent(null);
-        setStudentIdError(null);
-        setMultipleAnswerQuestions([]);
-        setIdDoubleShadeColumns([]);
-        setAlignmentError(null);
-        setCapturedImage(null);
+      setDetectedAnswers([]);
+      setDetectedStudentId('');
+      setMatchedStudent(null);
+      setStudentIdError(null);
+      setMultipleAnswerQuestions([]);
+      setIdDoubleShadeColumns([]);
+      setDetectedSheetFormat(getExpectedTemplateType());
+      setFormatDetectionConfidence(null);
+      setFormatDetectionNote(null);
+      setLastProcessedFormat(null);
+      setAlignmentError(null);
+      setCapturedImage(null);
         // Reset 200-item two-pass state
         setScanPage(1);
         setPage1Answers([]);
@@ -2552,7 +2709,7 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-4">
           <BackButton href={`/exams/${examId}`} asLink className="p-2 hover:bg-gray-100 rounded-lg transition-colors" />
           <div>
@@ -2560,19 +2717,68 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
             <p className="text-gray-600">{exam.title} • {exam.num_items} questions</p>
           </div>
         </div>
-        {recentScans.length > 0 && (
-          <div className="text-sm text-gray-600">
-            <CheckCircle className="w-4 h-4 inline mr-1 text-green-600" />
-            {recentScans.length} scanned this session
+        <div className="flex items-center gap-2">
+          <div className="w-[170px]">
+            <Select
+              value={manualSheetFormat === 'auto' ? 'auto' : String(manualSheetFormat)}
+              onValueChange={(value) => {
+                if (value === 'auto') {
+                  setManualSheetFormat('auto');
+                  return;
+                }
+                setManualSheetFormat(Number(value) as SupportedSheetFormat);
+              }}
+            >
+              <SelectTrigger className="h-9 text-xs">
+                <SelectValue placeholder="Sheet format" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">Auto-detect</SelectItem>
+                <SelectItem value="20">20-item</SelectItem>
+                <SelectItem value="50">50-item</SelectItem>
+                <SelectItem value="100">100-item</SelectItem>
+                <SelectItem value="150">150-item</SelectItem>
+                <SelectItem value="200">200-item</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
-        )}
+          {recentScans.length > 0 && (
+            <div className="text-sm text-gray-600">
+              <CheckCircle className="w-4 h-4 inline mr-1 text-green-600" />
+              {recentScans.length} scanned
+            </div>
+          )}
+        </div>
       </div>
+
+      <Card className="p-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
+          <span className="font-semibold text-slate-700">Expected: {getExpectedTemplateType()}-item</span>
+          <span className="text-slate-400">•</span>
+          <span className="font-semibold text-emerald-700">Active: {getTemplateType()}-item</span>
+          {lastProcessedFormat && (
+            <>
+              <span className="text-slate-400">•</span>
+              <span className="text-slate-600">Last scanned: {lastProcessedFormat}-item</span>
+            </>
+          )}
+          {formatDetectionConfidence !== null && (
+            <>
+              <span className="text-slate-400">•</span>
+              <span className="text-slate-600">Confidence: {Math.round(formatDetectionConfidence * 100)}%</span>
+            </>
+          )}
+        </div>
+        {formatDetectionNote && (
+          <p className="text-xs text-slate-500 mt-1">{formatDetectionNote}</p>
+        )}
+      </Card>
 
       {/* Mode: Camera */}
       {mode === 'camera' && (
         <Card className="overflow-hidden">
           {/* 200-item: show which page we're scanning */}
-          {getTemplateType() === 200 && (
+          {(getTemplateType() === 200 || lastProcessedFormat === 200) && (
             <div className="flex items-center justify-center gap-2 py-2 bg-emerald-800 text-white text-sm font-semibold">
               <span className="bg-white/20 rounded px-2 py-0.5">Page {scanPage} of 2</span>
               <span>{scanPage === 1 ? 'Scanning Questions 1–100' : 'Scanning Questions 101–200'}</span>
@@ -2726,6 +2932,10 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
                         setStudentIdError(null);
                         setMultipleAnswerQuestions([]);
                         setIdDoubleShadeColumns([]);
+                        setDetectedSheetFormat(getExpectedTemplateType());
+                        setFormatDetectionConfidence(null);
+                        setFormatDetectionNote(null);
+                        setLastProcessedFormat(null);
                         setCapturedImage(null);
                         setAlignmentError(null);
                         // Reset 200-item two-pass state
@@ -3058,6 +3268,10 @@ export default function OMRScanner({ examId }: OMRScannerProps) {
               setMultipleAnswerQuestions([]);
               setIdDoubleShadeColumns([]);
               setRawIdDigits([]); // Clear raw ID digit display
+              setDetectedSheetFormat(getExpectedTemplateType());
+              setFormatDetectionConfidence(null);
+              setFormatDetectionNote(null);
+              setLastProcessedFormat(null);
               setAlignmentError(null);
               setCapturedImage(null);
               // Reset 200-item two-pass state
